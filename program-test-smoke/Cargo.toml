@@ -1,0 +1,15 @@
+[package]
+name = "program-test-smoke"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+solana-program-test = "2.2"
+solana-sdk = "2.2"
+spl-token = { version = "6.0.0", features = ["no-entrypoint"] }
+spl-token-2022 = { version = "6.0.0", features = ["no-entrypoint"] }
+tokio = { version = "1", features = ["full"] }
+
+[[bin]]
+name = "program-test-smoke"
+path = "src/main.rs"
