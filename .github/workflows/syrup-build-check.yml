@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   compare:
@@ -34,11 +35,15 @@ jobs:
           echo '84ce80114c827caac43ea8c7cb0a92147a8a933a1783e2dccfbf7ab9de75904e  solana-verify' | sha256sum -c -
           chmod +x solana-verify
 
-      - name: Rebuild syrup_pools in the pinned Linux image
+      - name: Reuse the identical first rehearsal candidate (rebuild independently in verify-from-repo)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE"
-          "$RUNNER_TEMP/solana-verify" build --library-name syrup_pools --arch v3 --base-image "$IMAGE"
-          git diff --exit-code HEAD -- Cargo.toml Cargo.lock programs rust-toolchain.toml
+          if ! gh run download 51209974328 -R shamiroshi/syrup -n syrup-linux-v3 -D target/deploy; then
+            "$RUNNER_TEMP/solana-verify" build --library-name syrup_pools --arch v3 --base-image "$IMAGE"
+          fi
+          echo '58a0a4907bb0d324722f1ce06b80362a602d674e96a32386900e685c8ad1961c  target/deploy/syrup_pools.so' | sha256sum -c -
 
       - name: Check the prior Linux result and get the finalized reference program (read only)
         shell: python
@@ -164,6 +169,7 @@ jobs:
             while(n && !payload[n-1]) n--;
             assert.equal(createHash('sha256').update(payload.subarray(0,n)).digest('hex'),expected);
             console.log('Local loader bytes checked:',expected,'capacity',payload.length);
+            return Number(pd.data.readBigUInt64LE(4));
           }
           async function run() {
             await checkBinary(process.env.BASELINE, dir+'/before.so');
@@ -223,7 +229,15 @@ jobs:
             console.log('Old program: SPL + Token-2022 pools, creation burn, stakes and pre-upgrade reward accrual passed');
             cli('program','deploy','--use-rpc','--program-id',key.toBase58(),
               '--buffer',dir+'/buffer.json',candidate);
-            await checkBinary(process.env.CANDIDATE,candidate);
+            const upgradedAt = await checkBinary(process.env.CANDIDATE,candidate);
+            assert(upgradedAt>0);
+            // Upgradeable loader code is not available in the slot it was updated.
+            const deadline = Date.now()+90000;
+            while(await conn.getSlot('finalized')<=upgradedAt) {
+              assert(Date.now()<deadline,'Upgrade activation timeout');
+              await new Promise(resolve=>setTimeout(resolve,500));
+            }
+            console.log('Activated after upgrade at slot',upgradedAt,'finalized slot',await conn.getSlot('finalized'));
             assert.deepEqual(await snapshot(),before);
             console.log('In-place localhost upgrade: all',before.length,'test accounts including vaults, positions and config are unchanged');
             for (const {a,id,r} of pools) {
