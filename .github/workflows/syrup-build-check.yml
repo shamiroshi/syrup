@@ -1,0 +1,111 @@
+name: Check Syrup against mainnet
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SOURCE: a13d068bfab12f5c8a54c8e6c807fbca29460605
+      PROGRAM: 14YyhCGvcz4XXqMjW2Z4LjfwpBGuPp7uHKzKKTsa2LJE
+      # Solana Verified Builds 4.3.0, platform-tools v1.57
+      IMAGE: solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd
+    steps:
+      - name: Check out only the pinned public revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+
+      - name: Fetch and authenticate the official verifier release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          gh release download v0.6.1 --repo solana-foundation/solana-verifiable-build \
+            --pattern solana-verify-0.6.1-linux --output solana-verify
+          echo '84ce80114c827caac43ea8c7cb0a92147a8a933a1783e2dccfbf7ab9de75904e  solana-verify' | sha256sum -c -
+          chmod +x solana-verify
+
+      - name: Rebuild syrup_pools in the pinned Linux image
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          "$RUNNER_TEMP/solana-verify" build --library-name syrup_pools --arch v3 --base-image "$IMAGE"
+          git diff --exit-code HEAD -- Cargo.toml Cargo.lock programs rust-toolchain.toml
+
+      - name: Compare executable hashes (no signing or submission)
+        shell: python
+        run: |
+          import base64, hashlib, http.client, json, os, pathlib, subprocess
+
+          program = os.environ["PROGRAM"]
+          loader = "BPFLoaderUpgradeab1e11111111111111111111111"
+          binary = pathlib.Path("target/deploy/syrup_pools.so")
+          verifier = pathlib.Path(os.environ["RUNNER_TEMP"]) / "solana-verify"
+          local = subprocess.check_output([verifier, "get-executable-hash", binary], text=True).splitlines()[-1]
+
+          # solana-verify strips all trailing zero bytes before SHA-256.
+          def digest(elf):
+              if not elf.startswith(b"\x7fELF"):
+                  raise SystemExit("Missing program ELF")
+              return hashlib.sha256(elf.rstrip(b"\0")).hexdigest()
+
+          def account(address, encoding):
+              conn = http.client.HTTPSConnection("api.mainnet-beta.solana.com", timeout=20)
+              params = [address, {"encoding": encoding, "commitment": "finalized"}]
+              body = {"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo", "params": params}
+              conn.request("POST", "/", json.dumps(body), {"Content-Type": "application/json"})
+              response = conn.getresponse()
+              if response.status in (403, 429):
+                  raise PermissionError(f"public RPC HTTP {response.status}")
+              if response.status != 200:
+                  raise SystemExit(f"Unexpected public RPC HTTP {response.status}")
+              result = json.load(response)
+              if result.get("error", {}).get("code") in (403, 429):
+                  raise PermissionError("public RPC access limited")
+              value = result["result"]["value"]
+              if not value or value["owner"] != loader:
+                  raise SystemExit("Expected an upgradeable loader account")
+              return value
+
+          built = binary.read_bytes()
+          if local != digest(built):
+              raise SystemExit("Hash calculation disagrees with solana-verify")
+          try:
+              executable = account(program, "jsonParsed")
+              if not executable["executable"]:
+                  raise SystemExit("Program is not executable")
+              address = executable["data"]["parsed"]["info"]["programData"]
+              data = base64.b64decode(account(address, "base64")["data"][0], validate=True)
+              if int.from_bytes(data[:4], "little") != 3:
+                  raise SystemExit("Expected ProgramData")
+              slot = int.from_bytes(data[4:12], "little")
+              deployed = digest(data[45:])
+              scope = f"Live finalized mainnet, deployment slot {slot}"
+              for label, elf in [("Linux", built), ("Mainnet", data[45:])]:
+                  for path in [b"programs/syrup-pools/src/lib.rs", rb"programs\syrup-pools\src\lib.rs"]:
+                      if path in elf:
+                          print(f"{label} contains source path: {path.decode()}")
+          except PermissionError as error:
+              scope = "Snapshot only: mainnet deployment slot 484751319, checked at finalized slot 484798189"
+              deployed = "694b1119f73fb229777dfcf63dffc1b1911811bbf4ccd964ca67d143fddf0be9"
+              print(f"::warning::{error}. {scope}; not a live comparison.")
+
+          outcome = "MATCH" if local == deployed else "MISMATCH"
+          summary = f"""## Syrup Linux build: {outcome}
+          - Source: `{os.environ['SOURCE']}`
+          - Program: `{program}`
+          - Comparison: {scope}
+          - Linux: `{local}`
+          - Mainnet: `{deployed}`
+
+          Build comparison only; no public verification submitted."""
+          print(summary)
+          pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary + "\n")
+          if local != deployed:
+              raise SystemExit("Build succeeded but executable hashes differ")
