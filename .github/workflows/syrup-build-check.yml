@@ -1,4 +1,4 @@
-name: Check Syrup against mainnet
+name: Rehearse Syrup upgrade on localhost only
 
 on:
   workflow_dispatch:
@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
+      BASELINE: 694b1119f73fb229777dfcf63dffc1b1911811bbf4ccd964ca67d143fddf0be9
+      CANDIDATE: 4cd3faf665fed4a2a66ca2e074c3198d933a363a03b3416365fb3d0f7048b71f
       SOURCE: a13d068bfab12f5c8a54c8e6c807fbca29460605
       PROGRAM: 14YyhCGvcz4XXqMjW2Z4LjfwpBGuPp7uHKzKKTsa2LJE
       # Solana Verified Builds 4.3.0, platform-tools v1.57
@@ -38,74 +40,228 @@ jobs:
           "$RUNNER_TEMP/solana-verify" build --library-name syrup_pools --arch v3 --base-image "$IMAGE"
           git diff --exit-code HEAD -- Cargo.toml Cargo.lock programs rust-toolchain.toml
 
-      - name: Compare executable hashes (no signing or submission)
+      - name: Check the prior Linux result and get the finalized reference program (read only)
         shell: python
         run: |
-          import base64, hashlib, http.client, json, os, pathlib, subprocess
-
-          program = os.environ["PROGRAM"]
-          loader = "BPFLoaderUpgradeab1e11111111111111111111111"
+          import os, pathlib, base64, json, hashlib, subprocess, urllib.request, struct
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          def account(key,encoding):
+              payload = {"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":[key,{"encoding":encoding,"commitment":"finalized"}]}
+              req = urllib.request.Request("https://api.mainnet-beta.solana.com",data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=30) as resp:
+                  acc = json.load(resp)["result"]["value"]
+              assert acc["owner"] == "BPFLoaderUpgradeab1e11111111111111111111111"
+              return acc
+          def digest(binary):
+              assert binary[:4] == b'\x7fELF'
+              return hashlib.sha256(binary.rstrip(b'\0')).hexdigest()
           binary = pathlib.Path("target/deploy/syrup_pools.so")
-          verifier = pathlib.Path(os.environ["RUNNER_TEMP"]) / "solana-verify"
-          local = subprocess.check_output([verifier, "get-executable-hash", binary], text=True).splitlines()[-1]
+          candidate = binary.read_bytes()
+          actual = subprocess.check_output([tmp/"solana-verify","get-executable-hash",binary],text=True).splitlines()[-1]
+          assert actual == digest(candidate) == os.environ["CANDIDATE"]
+          print("Reproduced prior Linux verification hash:",actual,"file size",len(candidate))
+          program = account(os.environ["PROGRAM"],"jsonParsed")
+          assert program["executable"]
+          pd = account(program["data"]["parsed"]["info"]["programData"],"base64")
+          raw = base64.b64decode(pd["data"][0],validate=True)
+          assert struct.unpack_from("<IQ",raw)==(3,484751319)
+          original = raw[45:]
+          assert digest(original) == os.environ["BASELINE"]
+          (tmp/"before.so").write_bytes(original)
+          print("Checked mainnet program at slot 484751319:",digest(original),"capacity",len(original))
+          print("Extra program space needed:",max(0,len(candidate)-len(original)))
+          for path in [tmp/"before.so",binary]:
+              text = subprocess.check_output(["readelf","-W","-l",str(path)],text=True)
+              print(text)
+          if len(original)==len(candidate):
+              changes = sum(a!=b for a,b in zip(original,candidate))
+              print("Differing bytes:",changes)
+              print("Identical after replacing path separators only:",original.replace(b'\\',b'/')==candidate.replace(b'\\',b'/'))
 
-          # solana-verify strips all trailing zero bytes before SHA-256.
-          def digest(elf):
-              if not elf.startswith(b"\x7fELF"):
-                  raise SystemExit("Missing program ELF")
-              return hashlib.sha256(elf.rstrip(b"\0")).hexdigest()
+      - name: Retain only the public candidate executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: syrup-linux-v3
+          path: target/deploy/syrup_pools.so
+          if-no-files-found: error
+          retention-days: 7
 
-          def account(address, encoding):
-              conn = http.client.HTTPSConnection("api.mainnet-beta.solana.com", timeout=20)
-              params = [address, {"encoding": encoding, "commitment": "finalized"}]
-              body = {"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo", "params": params}
-              conn.request("POST", "/", json.dumps(body), {"Content-Type": "application/json"})
-              response = conn.getresponse()
-              if response.status in (403, 429):
-                  raise PermissionError(f"public RPC HTTP {response.status}")
-              if response.status != 200:
-                  raise SystemExit(f"Unexpected public RPC HTTP {response.status}")
-              result = json.load(response)
-              if result.get("error", {}).get("code") in (403, 429):
-                  raise PermissionError("public RPC access limited")
-              value = result["result"]["value"]
-              if not value or value["owner"] != loader:
-                  raise SystemExit("Expected an upgradeable loader account")
-              return value
+      - name: Install isolated validator and pinned application clients
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v4.3.0 --repo anza-xyz/agave --pattern solana-release-x86_64-unknown-linux-gnu.tar.bz2 --output "$RUNNER_TEMP/agave.tar.bz2"
+          cd "$RUNNER_TEMP"
+          echo 'c97289a8abb1d0efb497d8b5cb285baabd9b7f8ea6647f5d145c5dc8ff3611e8  agave.tar.bz2' | sha256sum -c -
+          tar -xjf agave.tar.bz2
+          echo "$RUNNER_TEMP/solana-release/bin" >> "$GITHUB_PATH"
+          cd "$GITHUB_WORKSPACE/app"
+          npm ci --ignore-scripts --no-audit --no-fund --legacy-peer-deps
 
-          built = binary.read_bytes()
-          if local != digest(built):
-              raise SystemExit("Hash calculation disagrees with solana-verify")
-          try:
-              executable = account(program, "jsonParsed")
-              if not executable["executable"]:
-                  raise SystemExit("Program is not executable")
-              address = executable["data"]["parsed"]["info"]["programData"]
-              data = base64.b64decode(account(address, "base64")["data"][0], validate=True)
-              if int.from_bytes(data[:4], "little") != 3:
-                  raise SystemExit("Expected ProgramData")
-              slot = int.from_bytes(data[4:12], "little")
-              deployed = digest(data[45:])
-              scope = f"Live finalized mainnet, deployment slot {slot}"
-              for label, elf in [("Linux", built), ("Mainnet", data[45:])]:
-                  for path in [b"programs/syrup-pools/src/lib.rs", rb"programs\syrup-pools\src\lib.rs"]:
-                      if path in elf:
-                          print(f"{label} contains source path: {path.decode()}")
-          except PermissionError as error:
-              scope = "Snapshot only: mainnet deployment slot 484751319, checked at finalized slot 484798189"
-              deployed = "694b1119f73fb229777dfcf63dffc1b1911811bbf4ccd964ca67d143fddf0be9"
-              print(f"::warning::{error}. {scope}; not a live comparison.")
-
-          outcome = "MATCH" if local == deployed else "MISMATCH"
-          summary = f"""## Syrup Linux build: {outcome}
-          - Source: `{os.environ['SOURCE']}`
-          - Program: `{program}`
-          - Comparison: {scope}
-          - Linux: `{local}`
-          - Mainnet: `{deployed}`
-
-          Build comparison only; no public verification submitted."""
-          print(summary)
-          pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary + "\n")
-          if local != deployed:
-              raise SystemExit("Build succeeded but executable hashes differ")
+      - name: Exercise upgrade, preserved state and exact verifier on loopback only
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANCHOR_PROVIDER_URL=http://127.0.0.1:8899
+          export ANCHOR_WALLET="$RUNNER_TEMP/authority.json"
+          solana-keygen new --silent --no-bip39-passphrase --outfile "$ANCHOR_WALLET"
+          solana-keygen new --silent --no-bip39-passphrase --outfile "$RUNNER_TEMP/buffer.json"
+          authority=$(solana-keygen pubkey "$ANCHOR_WALLET")
+          solana config set --url "$ANCHOR_PROVIDER_URL" --keypair "$ANCHOR_WALLET"
+          solana-test-validator --bind-address 127.0.0.1 --rpc-port 8899 --mint "$authority" \
+            --ledger "$RUNNER_TEMP/test-ledger" --upgradeable-program "$PROGRAM" "$RUNNER_TEMP/before.so" "$authority" \
+            > "$RUNNER_TEMP/start.log" 2>&1 &
+          validator=$!
+          trap 'kill "$validator" 2>/dev/null || true' EXIT
+          for i in {1..60}; do
+            if curl -fsS "$ANCHOR_PROVIDER_URL/health" 2>/dev/null | grep -qx ok; then break; fi
+            if ! kill -0 "$validator" 2>/dev/null; then
+              cat "$RUNNER_TEMP/start.log"
+              test ! -f "$RUNNER_TEMP/test-ledger/validator.log" || tail -n 50 "$RUNNER_TEMP/test-ledger/validator.log"
+              exit 1
+            fi
+            sleep 1
+          done
+          solana --url "$ANCHOR_PROVIDER_URL" program show "$PROGRAM"
+          cat >app/rehearse.cjs <<'FIXTURE'
+          // Isolated validator only. No external connections or existing wallet files.
+          const assert = require('node:assert/strict');
+          const {execFileSync} = require('node:child_process');
+          const {createHash} = require('node:crypto');
+          const fs = require('node:fs');
+          const {AnchorProvider, Program, Wallet, BN, web3} = require('@coral-xyz/anchor');
+          const {TOKEN_PROGRAM_ID: SPL, TOKEN_2022_PROGRAM_ID: T22, createMint,
+            createAccount, getAccount, mintTo, getMint} = require('@solana/spl-token');
+          const url = 'http://127.0.0.1:8899';
+          const conn = new web3.Connection(url, 'confirmed');
+          const admin = web3.Keypair.generate();
+          const user = web3.Keypair.generate();
+          const sponsor = web3.Keypair.generate();
+          const opts = {commitment:'confirmed', preflightCommitment:'confirmed'};
+          const p = new Program(require('./src/idl/syrup_pools.json'),
+            new AnchorProvider(conn, new Wallet(admin), opts));
+          const key = p.programId;
+          assert.equal(key.toBase58(), process.env.PROGRAM);
+          const pda = (s,...args) => web3.PublicKey.findProgramAddressSync(
+            [Buffer.from(s), ...args.map(x => Buffer.isBuffer(x) ? x : x.toBuffer())],key)[0];
+          const config = pda('config'), systemProgram = web3.SystemProgram.programId;
+          const amount = async (a,t) => (await getAccount(conn,a,'confirmed',t)).amount;
+          const bn = x => new BN(String(x));
+          const send = (ix, accounts, signer) => ix.accounts(accounts)
+            .signers(signer ? [signer] : []).rpc(opts);
+          const candidate = 'target/deploy/syrup_pools.so';
+          const dir = process.env.RUNNER_TEMP;
+          const cli = (...args) => execFileSync('solana',['--url',url,'--keypair',dir+'/authority.json',
+            '--commitment','confirmed',...args],{stdio:['ignore','pipe','inherit'],timeout:180000});
+          async function checkBinary(expected, file) {
+            const data = (await conn.getAccountInfo(key)).data;
+            const pd = await conn.getAccountInfo(new web3.PublicKey(data.subarray(4,36)));
+            const payload = pd.data.subarray(45);
+            const expectedBytes = fs.readFileSync(file);
+            assert(payload.subarray(0,expectedBytes.length).equals(expectedBytes));
+            assert(payload.subarray(expectedBytes.length).every(x => !x));
+            let n = payload.length;
+            while(n && !payload[n-1]) n--;
+            assert.equal(createHash('sha256').update(payload.subarray(0,n)).digest('hex'),expected);
+            console.log('Local loader bytes checked:',expected,'capacity',payload.length);
+          }
+          async function run() {
+            await checkBinary(process.env.BASELINE, dir+'/before.so');
+            for(const owner of [admin,user,sponsor]) {
+              const sig = await conn.requestAirdrop(owner.publicKey, 5e9);
+              const result = await conn.confirmTransaction(sig, 'confirmed');
+              assert.equal(result.value.err,null);
+            }
+            const token = async (t) => {
+              const mint = await createMint(conn,admin,admin.publicKey,null,6,undefined,opts,t);
+              const balances = [];
+              for (const owner of [admin,user,sponsor]) {
+                const a = await createAccount(conn,admin,mint,owner.publicKey,undefined,opts,t);
+                await mintTo(conn,admin,mint,a,admin,10000000000n,[],opts,t);
+                balances.push(a);
+              }
+              return {mint,balances,t};
+            };
+            const syrup = await token(T22), reward = await token(SPL);
+            const common = {config,systemProgram,admin:admin.publicKey,treasury:admin.publicKey};
+            await send(p.methods.initializeConfig(bn(0),bn(0)),common);
+            await send(p.methods.updateConfig(syrup.mint,null,null,null,null,null),common);
+            await send(p.methods.setSyrupPrice(bn(100000000)),common);
+            const snapshotKeys = [config,syrup.mint,reward.mint,...syrup.balances,...reward.balances];
+            const pools = [];
+            const supply = async () => (await getMint(conn,syrup.mint,'confirmed',T22)).supply;
+            const initialSupply = await supply();
+            for(const i of [0,1]) {
+              const r = i ? reward : syrup;
+              const id = bn(i), pool = pda('pool',id.toArrayLike(Buffer,'le',8));
+              const a = {...common,pool,stakeVault:pda('stake_vault',pool), rewardVault:pda('reward_vault',pool),
+                user:user.publicKey,position:pda('position',pool,user.publicKey),
+                stakeMint:syrup.mint,stakeTokenProgram:T22,userStake:syrup.balances[1],
+                rewardMint:r.mint,rewardTokenProgram:r.t,userReward:r.balances[1],
+                syrupMint:syrup.mint,adminSyrup:syrup.balances[0],tokenProgram:T22,
+                creator:admin.publicKey,creatorSyrup:syrup.balances[0],syrupTokenProgram:T22,
+                creatorReward:r.balances[0],contributor:sponsor.publicKey,contributorReward:r.balances[2]};
+              const args = [id,bn(1800000000),bn(0),bn(1800)];
+              await send(i ? p.methods.createPool(...args,false,'TEST-REWARD') :
+                p.methods.createOfficialPool(...args,'TEST-TEST'),a);
+              await send(p.methods.stake(id,bn(1000000000)),a,user);
+              assert.equal(await amount(a.stakeVault,T22),1000000000n);
+              snapshotKeys.push(pool,a.position,a.stakeVault,a.rewardVault);
+              pools.push({a,id,r});
+            }
+            assert.equal(initialSupply-await supply(),100000000n);
+            await new Promise(resolve=>setTimeout(resolve,2300));
+            for(const {a,id} of pools) {
+              await send(p.methods.updatePoolAccounting(id),{pool:a.pool});
+              const state = await p.account.pool.fetch(a.pool);
+              assert(state.rewardEmitted.gtn(0));
+            }
+            const snapshot = async () => (await conn.getMultipleAccountsInfo(snapshotKeys)).map(x => {
+              assert(x); return [x.owner.toBase58(),x.lamports,x.data.toString('base64')];
+            });
+            const before = await snapshot();
+            console.log('Old program: SPL + Token-2022 pools, creation burn, stakes and pre-upgrade reward accrual passed');
+            cli('program','deploy','--use-rpc','--program-id',key.toBase58(),
+              '--buffer',dir+'/buffer.json',candidate);
+            await checkBinary(process.env.CANDIDATE,candidate);
+            assert.deepEqual(await snapshot(),before);
+            console.log('In-place localhost upgrade: all',before.length,'test accounts including vaults, positions and config are unchanged');
+            for (const {a,id,r} of pools) {
+              const state = await p.account.pool.fetch(a.pool);
+              const prepaid = BigInt(state.rewardEmitted.toString());
+              const position = await p.account.userPosition.fetch(a.position);
+              assert.equal(position.amount.toString(),'1000000000');
+              const initial = await amount(a.userReward,r.t);
+              await send(p.methods.contribute(id,bn(100000000)),a,sponsor);
+              assert.equal((await p.account.pool.fetch(a.pool)).rewardFunded.toString(),'1900000000');
+              assert.equal(await amount(a.rewardVault,r.t),1900000000n);
+              if(id.isZero()) {
+                await send(p.methods.compound(id),a,user);
+                assert((await amount(a.stakeVault,T22))>=1000000000n+prepaid);
+              } else {
+                await send(p.methods.harvest(id),a,user);
+                assert((await amount(a.userReward,r.t))>=initial+prepaid);
+              }
+              const principal = await amount(a.stakeVault,T22);
+              const walletBefore = await amount(a.userStake,T22);
+              await send(p.methods.unstake(id,bn('18446744073709551615')),a,user);
+              assert((await amount(a.userStake,T22)) >= walletBefore+principal);
+              assert.equal(await amount(a.stakeVault,T22),0n);
+              const final = await p.account.pool.fetch(a.pool);
+              assert(final.totalStaked.isZero());
+              assert.equal(BigInt(final.rewardPaidOut.toString())+await amount(a.rewardVault,r.t),1900000000n);
+              console.log('Pool',id.toString(),': contribution,',id.isZero()?'compound':'harvest',', prior rewards, full exit and token reconciliation passed');
+            }
+          }
+          run().then(()=>process.exit(0)).catch(e=>{console.error(e);process.exit(1)});
+          FIXTURE
+          node app/rehearse.cjs
+          solana --url "$ANCHOR_PROVIDER_URL" program show "$PROGRAM"
+          # Repeat the verifier's repository build independently. Decline any metadata write.
+          echo n | "$RUNNER_TEMP/solana-verify" verify-from-repo \
+            --url "$ANCHOR_PROVIDER_URL" --program-id "$PROGRAM" https://github.com/shamiroshi/syrup \
+            --commit-hash "$SOURCE" --library-name syrup_pools --base-image "$IMAGE" --arch v3 \
+            | tee "$RUNNER_TEMP/compare.log"
+          grep -F "Executable Program Hash from repo: $CANDIDATE" "$RUNNER_TEMP/compare.log"
+          grep -F "On-chain Program Hash: $CANDIDATE" "$RUNNER_TEMP/compare.log"
+          echo 'Local validator ONLY: upgrade, state continuity, payouts and independent repository build matched. Mainnet is unchanged and still differs.' >> "$GITHUB_STEP_SUMMARY"
